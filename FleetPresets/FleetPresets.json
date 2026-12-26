@@ -1,0 +1,16 @@
+{
+  "Author": "Roxyz0501",
+  "Name": "Fleet Presets",
+  "InternalName": "FleetPresets",
+  "Punchline": "Apply AutoRetainer submarine and retainer settings by slot across characters.",
+  "Description": "Open /fleetpresets to choose AutoRetainer characters, set individual submarine or retainer slots, and review changes before applying. Includes an exploration and leveling preset and a one-step undo. Requires AutoRetainer.",
+  "AssemblyVersion": "1.0.0.0",
+  "DalamudApiLevel": 15,
+  "LoadRequiredState": 1,
+  "LoadSync": true,
+  "LoadPriority": 1,
+  "RepoUrl": "https://github.com/Roxyz0501/FleetPresets",
+  "IconUrl": "https://raw.githubusercontent.com/Roxyz0501/FleetPresets/main/FleetPresets/images/icon.png",
+  "ApplicableVersion": "any",
+  "Tags": ["AutoRetainer", "submarine", "retainer", "voyage", "utility"]
+}
