@@ -26,6 +26,7 @@ internal static class LocaleTests
             Before After Preview Apply Back ShowUnchanged NoChanges ReviewHint OrderHint RetHint Success
             Partial Stale Unavailable NoPlan SelectHint Changed Skipped Undo UndoReview IdleHint Selected AllVisible
             VoyagePlans UsePlan UnlockPlan ChoosePlan Linked PlanError PlanRemoved EmptyPlans Revised
+            NextRoute ToSlot EverySlot RouteHelp InvalidRoute NewRoutes NewPlan RouteFailed NoMaps ForcedUnlock
             """;
         foreach (var key in required.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
             Check(Loc.Messages.ContainsKey(key), key);

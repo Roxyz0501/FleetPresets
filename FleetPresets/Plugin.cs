@@ -21,6 +21,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly StandardPluginInfo info;
     private readonly CommandInfo commandInfo;
     private readonly AutoRetainerClient api;
+    private readonly Lazy<RouteBook> routes;
     private readonly CancellationTokenRegistration shutdown, unloading;
     private readonly object lifecycle = new();
     private Editor editor = new();
@@ -32,7 +33,7 @@ public sealed class Plugin : IDalamudPlugin
     private string T(string key) => Loc.Get(Code, key);
 
     public Plugin(IDalamudPluginInterface pi, ICommandManager commands, IFramework framework,
-        IClientState client, IChatGui chat, IGameLifecycle lifetime, IPluginLog log)
+        IClientState client, IChatGui chat, IGameLifecycle lifetime, IPluginLog log, IDataManager data)
     {
         this.pi = pi;
         this.commands = commands;
@@ -41,6 +42,15 @@ public sealed class Plugin : IDalamudPlugin
         this.chat = chat;
         this.log = log;
         api = new(pi);
+        routes = new(() =>
+        {
+            try { return RouteBook.Load(data); }
+            catch (Exception ex)
+            {
+                log.Warning("Fleet Presets route data unavailable ({Kind})", ex.GetType().Name);
+                return RouteBook.Empty;
+            }
+        });
         settings = new SettingsStore(pi.ConfigFile.FullName, () => client.ClientLanguage.ToString(),
             () => pi.UiLanguage, (key, ex) => log.Warning("Fleet Presets {Status} ({Kind})", key, ex?.GetType().Name ?? key));
         fonts = new(pi.UiBuilder.FontAtlas, [Loc.InfoGlyphs]);
@@ -71,6 +81,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private void Open()
     {
+        editor.Subs.Book = routes.Value;
         drawErrors = 0;
         open = true;
     }

@@ -7,6 +7,7 @@ internal static class Program
     {
         var checks = StorageTests.Run();
         checks += BatchTests.Run();
+        checks += RouteBookTests.Run();
         checks += LocaleTests.Run();
         checks += UiTests.Run();
         Console.WriteLine($"{checks} checks passed.");
@@ -57,6 +58,8 @@ internal static class Program
             d.Selected.UnionWith(owners);
             d.ShowSelection();
         }
+        demo.Subs.Book = new([(1, "溺没海", 15, "O"), (1, "溺没海", 10, "J"),
+            (1, "溺没海", 1, "A"), (1, "溺没海", 2, "B"), (2, "Sea II", 46, "O"), (2, "Sea II", 41, "J")]);
         demo.Subs.Plans = [.. routes, .. unlocks];
         demo.Retainers.Plans = ventures;
         demo.Subs.Rules =

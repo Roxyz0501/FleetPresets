@@ -4,6 +4,8 @@ namespace FleetPresets;
 internal sealed class Draft(Kind kind)
 {
     public readonly Kind Kind = kind;
+    public RouteBook Book = RouteBook.Empty;
+    public bool Enforced { get; private set; }
     public Rule[] Rules = Enumerable.Repeat(Rule.Keep, kind == Kind.Subs ? 4 : 10).ToArray();
     private SavedPlan[] plans = [];
     private readonly Dictionary<SavedPlan, string> captions = [];
@@ -16,6 +18,7 @@ internal sealed class Draft(Kind kind)
         set
         {
             plans = value;
+            Enforced = plans.Any(p => p.Enforced);
             captions.Clear();
             summaries.Clear();
             vessels.Clear();
@@ -31,21 +34,42 @@ internal sealed class Draft(Kind kind)
                     if (group.Count() > 1) label = $"[{++index}] {label}";
                     captions[p] = label;
                     if (p.Kind == PlanKind.Venture) ventures[p.Json] = label;
-                    else vessels[(p.Kind, p.Id)] = label;
+                    else vessels[(p.Kind, p.Id)] = WithRoute(label, p);
                 }
             }
         }
     }
 
     public string Label(SavedPlan plan) => captions.GetValueOrDefault(plan) ?? SavedPlan.Caption(plan.Name);
+    private string WithRoute(string label, SavedPlan plan) =>
+        plan.Kind == PlanKind.Route && Book.Describe(plan.Points) is { } route && route != label
+            ? $"{route} / {label}" : label;
+
+    public SavedPlan ForRoute(uint[] points, string name)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var plan in Plans.Concat(Rules.Select(r => r.Plan).OfType<SavedPlan>()))
+        {
+            if (plan.Kind != PlanKind.Route) continue;
+            if (plan.Points.SequenceEqual(points)) return plan;
+            names.Add(plan.Name);
+        }
+        var unique = name;
+        for (int n = 2; names.Contains(unique); n++) unique = $"{name} ({n})";
+        return SavedPlan.CreateRoute(points, unique);
+    }
+
     public string Summary(SavedPlan plan)
     {
-        if (!summaries.TryGetValue(plan, out var text)) summaries[plan] = text = plan.Summary();
+        if (plan.Pending) return Book.Describe(plan.Points) ?? plan.Summary();
+        if (!summaries.TryGetValue(plan, out var text)) summaries[plan] = text =
+            plan.Kind == PlanKind.Route ? Book.Describe(plan.Points) ?? plan.Summary() : plan.Summary();
         return text;
     }
 
-    public string Assignment(Options? options) => options switch
+    public string Assignment(Options? options, SavedPlan? requested = null) => options switch
     {
+        Ship { Behavior: Behavior.Route } when requested is { Pending: true } => WithRoute(Label(requested), requested),
         Ship { Behavior: Behavior.Route } s => vessels.GetValueOrDefault((PlanKind.Route, s.PointPlan)) ?? s.PointPlan,
         Ship { Behavior: Behavior.Unlock } s when s.UnlockPlan != Guid.Empty.ToString() =>
             vessels.GetValueOrDefault((PlanKind.Unlock, s.UnlockPlan)) ?? s.UnlockPlan,
@@ -87,6 +111,18 @@ internal sealed class Draft(Kind kind)
         for (int i = 0; i < Rules.Length; i++)
         {
             if (Rules[i].Plan is not { } choice || available.Contains(choice)) continue;
+            if (choice.Pending && !CatalogError)
+            {
+                var points = choice.Points;
+                var existing = available.FirstOrDefault(p => p.Kind == PlanKind.Route && p.Points.SequenceEqual(points));
+                if (existing != null)
+                {
+                    Rules[i] = Rules[i] with { Plan = existing };
+                    continue;
+                }
+                if (!available.Any(p => p.Kind == PlanKind.Route &&
+                    (p.Id == choice.Id || string.Equals(p.Name, choice.Name, StringComparison.OrdinalIgnoreCase)))) continue;
+            }
             Rules[i] = Rule.Keep;
             Status = "PlanRemoved";
         }
@@ -146,6 +182,8 @@ internal sealed class Draft(Kind kind)
             case "Success":
             case "Partial":
                 var previousUndo = Undo;
+                if (result.Routes != null)
+                    Plans = [.. result.Routes, .. Plans.Where(p => p.Kind != PlanKind.Route)];
                 if (result.Latest != null) Load(result.Latest);
                 else { Ready = false; Cancel(); }
                 Undo = reverting
@@ -157,6 +195,7 @@ internal sealed class Draft(Kind kind)
                 Array.Fill(Rules, Rule.Keep);
                 break;
             case "Stale":
+            case "RouteFailed":
                 Ready = false;
                 Cancel();
                 break;

@@ -7,8 +7,23 @@ internal enum PlanKind { Route, Unlock, Venture }
 
 // A voyage plan is a reference. An assigned venture plan is an independent
 // copy. Saved venture plans with different names can legitimately share a GUID.
-internal sealed record SavedPlan(PlanKind Kind, string Id, string Name, string Json)
+internal sealed record SavedPlan(PlanKind Kind, string Id, string Name, string Json, bool Pending = false)
 {
+    public uint[] Points => Kind == PlanKind.Route ? JObject.Parse(Json)["Points"]!.Values<uint>().ToArray() : [];
+    public bool Enforced => Kind == PlanKind.Unlock && (bool)JObject.Parse(Json)["EnforcePlan"]!;
+
+    public static SavedPlan CreateRoute(uint[] points, string name)
+    {
+        if (points.Length is < 1 or > 5 || points.Contains(0u) || points.Distinct().Count() != points.Length)
+            throw new ArgumentException("Invalid voyage points.", nameof(points));
+        var id = Guid.NewGuid().ToString();
+        var plan = new JObject { ["GUID"] = id, ["Name"] = name, ["Points"] = new JArray(points) };
+        return new(PlanKind.Route, id, name, plan.ToString(Formatting.None), Pending: true);
+    }
+
+    public bool MatchesRoute(SavedPlan other) => Kind == PlanKind.Route && other.Kind == Kind &&
+        other.Id == Id && other.Name == Name && other.Points.SequenceEqual(Points);
+
     public static SavedPlan[] Parse(PlanKind kind, JArray source)
     {
         var rows = source.OfType<JObject>().ToArray();
@@ -72,8 +87,23 @@ internal sealed record SavedPlan(PlanKind Kind, string Id, string Name, string J
         var required = changes.Select(c => c.Required).OfType<SavedPlan>().Distinct();
         foreach (var group in required.GroupBy(p => p.Kind))
         {
-            var fresh = Read(client, group.Key).ToHashSet();
-            if (!group.All(fresh.Contains)) return false;
+            var rows = client.Plans(group.Key);
+            var fresh = Parse(group.Key, rows).ToHashSet();
+            foreach (var plan in group)
+            {
+                if (!plan.Pending)
+                {
+                    if (!fresh.Contains(plan)) return false;
+                    continue;
+                }
+                // An external edit since preview must never result in a duplicate
+                // or silently switch the user to a plan they did not confirm.
+                var points = plan.Points;
+                if (group.Key != PlanKind.Route ||
+                    rows.OfType<JObject>().Any(r => Text(r["GUID"]) == plan.Id ||
+                        string.Equals(Text(r["Name"]), plan.Name, StringComparison.OrdinalIgnoreCase)) ||
+                    fresh.Any(p => p.Points.SequenceEqual(points))) return false;
+            }
         }
         return true;
     }

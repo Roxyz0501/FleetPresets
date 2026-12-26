@@ -1,6 +1,6 @@
 namespace FleetPresets;
 
-internal sealed record Outcome(string Status, Change[] Verified, Entry[]? Latest = null);
+internal sealed record Outcome(string Status, Change[] Verified, Entry[]? Latest = null, SavedPlan[]? Routes = null);
 
 internal static class Batch
 {
@@ -26,6 +26,21 @@ internal static class Batch
         }
         catch (Exception) { return new("Missing", []); }
 
+        SavedPlan[]? routes = null;
+        var additions = changes.Select(c => c.Required).OfType<SavedPlan>().Where(p => p.Pending).Distinct().ToArray();
+        if (additions.Length > 0)
+        {
+            // Register once, after all preflight checks, and verify through
+            // the ordinary detached IPC snapshot before assigning any GUID.
+            try
+            {
+                if (kind != Kind.Subs || !client.AddRoutes(additions)) return new("RouteFailed", []);
+                routes = SavedPlan.Read(client, PlanKind.Route);
+                if (additions.Any(plan => !routes.Any(plan.MatchesRoute))) return new("RouteFailed", []);
+            }
+            catch (Exception) { return new("RouteFailed", []); }
+        }
+
         try
         {
             foreach (var write in writes) write();
@@ -39,7 +54,7 @@ internal static class Batch
         {
             var final = Snapshot.Read(client, kind);
             var verified = changes.Where(c => final.Matches(c.Target, c.After)).ToArray();
-            return new(verified.Length == changes.Length ? "Success" : "Partial", verified, final.Entries());
+            return new(verified.Length == changes.Length ? "Success" : "Partial", verified, final.Entries(), routes);
         }
         catch (Exception) { return new("Partial", []); }
     }

@@ -115,7 +115,7 @@ internal sealed partial class Editor
             }
             else ImGui.TextWrapped(T("RetHint"));
             if (draft.CatalogError) ImGui.TextWrapped(T("PlanError"));
-            else if (draft.Plans.Length == 0) ImGui.TextWrapped(T("EmptyPlans"));
+            else if (!sub && draft.Plans.Length == 0) ImGui.TextWrapped(T("EmptyPlans"));
             ImGui.Spacing();
             if (ImGui.Button(T("CopyAll") + "###Copy")) Array.Fill(draft.Rules, draft.Rules[0]);
             if (ImGui.GetContentRegionAvail().X > 0 &&
@@ -147,6 +147,7 @@ internal sealed partial class Editor
                 }
                 ImGui.EndTable();
             }
+            if (sub) DrawNextRoute(draft);
             ImGui.Spacing();
             Current(draft);
         }
@@ -158,6 +159,78 @@ internal sealed partial class Editor
         ImGui.EndDisabled();
         ImGui.SameLine();
         ImGui.TextWrapped(T(draft.Selected.Count == 0 ? "SelectHint" : "IdleHint"));
+    }
+
+    private int routeSlot = 1;
+    private uint sea;
+    private string routeInput = "OJ";
+    private (uint Sea, string Text) lastInput;
+    private uint[] nextRoute = [];
+    private string routePreview = "";
+
+    private void DrawNextRoute(Draft draft)
+    {
+        ImGui.Spacing();
+        ImGui.Separator();
+        var book = draft.Book;
+        if (book.Maps.Length == 0)
+        {
+            ImGui.TextWrapped(T("NoMaps"));
+            return;
+        }
+        if (sea == 0) sea = book.Maps[0];
+        ImGui.TextColored(Teal, T("NextRoute"));
+        ImGui.SameLine();
+        ImGui.PushFont(names);
+        Inline(routePreview);
+        ImGui.PopFont();
+
+        string SlotName(int n) => n == 0 ? T("EverySlot") : $"{T("Slot")} {n}";
+        float available = ImGui.GetContentRegionAvail().X - 3 * ImGui.GetStyle().ItemSpacing.X;
+        float button = ImGui.CalcTextSize(T("ToSlot")).X + 28;
+        float slot = Math.Max(ImGui.CalcTextSize(SlotName(1)).X, ImGui.CalcTextSize(SlotName(0)).X) + 40;
+        float map = (available - button - slot) * .58f;
+        ImGui.SetNextItemWidth(slot);
+        if (ImGui.BeginCombo("##routeSlot", SlotName(routeSlot)))
+        {
+            for (int i = 1; i <= draft.Rules.Length; i++)
+                if (ImGui.Selectable(SlotName(i), routeSlot == i)) routeSlot = i;
+            if (ImGui.Selectable(SlotName(0), routeSlot == 0)) routeSlot = 0;
+            ImGui.EndCombo();
+        }
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(map);
+        ImGui.PushFont(names);
+        if (ImGui.BeginCombo("##sea", book.Sea(sea)))
+        {
+            foreach (var id in book.Maps)
+                if (ImGui.Selectable(book.Sea(id), sea == id)) sea = id;
+            ImGui.EndCombo();
+        }
+        else if (ImGui.IsItemHovered()) ImGui.SetTooltip(book.Sea(sea));
+        ImGui.PopFont();
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(available - slot - map - button);
+        ImGui.InputTextWithHint("##routeInput", "OJ", ref routeInput, 48);
+        if (ImGui.IsItemHovered() || ImGui.IsItemActive()) ImGui.SetTooltip(T("RouteHelp"));
+        if (lastInput != (sea, routeInput))
+        {
+            lastInput = (sea, routeInput);
+            routePreview = book.TryParse(sea, routeInput, out nextRoute) ? book.Describe(nextRoute)! : "";
+        }
+        ImGui.SameLine();
+        ImGui.BeginDisabled(nextRoute.Length == 0);
+        if (Primary(T("ToSlot") + "###ToSlot", new(button, 0)))
+        {
+            var code = book.ShortCode(nextRoute);
+            var plan = draft.ForRoute(nextRoute, sea == 1 ? code : $"{book.Sea(sea)} {code}");
+            for (int i = 0; i < draft.Rules.Length; i++)
+                if (routeSlot == 0 || routeSlot == i + 1)
+                    draft.Rules[i] = draft.Rules[i] with { Behavior = null, Plan = plan };
+        }
+        ImGui.EndDisabled();
+        if (nextRoute.Length == 0) ImGui.TextWrapped(T("InvalidRoute"));
+        ImGui.Spacing();
     }
 
     private void Current(Draft draft)
@@ -371,6 +444,10 @@ internal sealed partial class Editor
         if (draft.Reverting) ImGui.TextColored(Amber, T("UndoReview"));
         ImGui.TextWrapped(T("ReviewHint"));
         var rows = draft.Review!;
+        if (rows.Any(c => c.Required is { Pending: true } && draft.Included.Contains(c.Target)))
+            ImGui.TextWrapped(T("NewRoutes"));
+        if (draft.Enforced && rows.Any(c => c.After is Ship { Behavior: Behavior.Route } && draft.Included.Contains(c.Target)))
+            ImGui.TextWrapped(T("ForcedUnlock"));
         if (formattedReview != rows || reviewLanguage != language)
         {
             labels = rows.Select(c =>
@@ -381,7 +458,7 @@ internal sealed partial class Editor
                 return ($"{c.Target.Slot}  {c.Target.Name}",
                     Describe(c.Before, modeChanged && c.After is not Ship { Behavior: Behavior.Unlock }),
                     c.Issue != "" ? T(c.Issue) : Describe(c.After, modeChanged) + (revised ? " / " + T("Revised") : ""),
-                    draft.Assignment(c.Before), c.Issue != "" ? "" : draft.Assignment(c.After));
+                    draft.Assignment(c.Before), c.Issue != "" ? "" : draft.Assignment(c.After, c.Required));
             }).ToArray();
             formattedReview = rows;
             reviewLanguage = language;
@@ -429,6 +506,11 @@ internal sealed partial class Editor
                 PlanLine(labels[i].FromPlan);
                 ImGui.PushStyleColor(ImGuiCol.Text, c.Issue != "" ? Amber : selected ? Teal : Vector4.One);
                 Cell(labels[i].After);
+                if (c.Required is { Pending: true })
+                {
+                    ImGui.TextColored(Amber, T("NewPlan"));
+                    ImGui.SameLine();
+                }
                 PlanLine(labels[i].ToPlan);
                 ImGui.PopStyleColor();
                 ImGui.PopID();

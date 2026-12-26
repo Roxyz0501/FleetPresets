@@ -30,10 +30,12 @@ internal static unsafe class UiTests
             io.DeltaTime = 1f / 60;
             io.ConfigInputTrickleEventQueue = false;
             var atlas = DispatchProxy.Create<IFontAtlas, FontProxy>();
-            using var fonts = new LocalizedFonts(atlas, [Loc.InfoGlyphs]);
+            // Simulate the game font used to display sheet and character names.
+            const string gameGlyphs = "溺没海";
+            using var fonts = new LocalizedFonts(atlas, [Loc.InfoGlyphs, gameGlyphs]);
             io.Fonts.Build();
             Check(FontProxy.Faces.Count == 4, "CJK face count");
-            var glyphs = (Loc.FontText + Loc.InfoGlyphs).Distinct().Where(c => !char.IsControl(c)).ToArray();
+            var glyphs = (Loc.FontText + Loc.InfoGlyphs + gameGlyphs).Distinct().Where(c => !char.IsControl(c)).ToArray();
             foreach (var font in FontProxy.Faces)
                 foreach (var c in glyphs)
                     Check(font.FindGlyphNoFallback(c) != null, $"missing glyph U+{(int)c:X4}");
@@ -204,6 +206,59 @@ internal static unsafe class UiTests
                 }
             }
             io.DisplaySize = new(1000, 690);
+            var next = Demo(false, false);
+            var ships = next.Subs;
+            Array.Fill(ships.Rules, Rule.Keep);
+            ships.Rules[0] = new(Behavior.Level, Mode.Several, Active: true);
+            for (int i = 0; i < 4; i++) Frame(next, "ja", false);
+            Click(next, new(940, 371));
+            var firstPlan = ships.Rules[0].Plan;
+            Check(firstPlan is { Pending: true, Name: "OJ" } && firstPlan.Points.SequenceEqual([15u, 10u]) &&
+                ships.Rules[0] is { EffectiveBehavior: Behavior.Route, Active: true, Mode: Mode.Several } &&
+                ships.Rules.Skip(1).All(rule => rule == Rule.Keep), "next OJ in one slot only");
+            Click(next, new(360, 373));
+            Click(next, PlanChoice("全枠"));
+            Click(next, new(940, 371));
+            Check(ships.Rules.All(r => r.Plan == firstPlan) && ships.Rules[1].Active == null,
+                "all slots share one plan, other settings unchanged");
+            Renderer.Snapshot(Path.Combine(output, "ja-next-route.png"), textures);
+            Click(next, new(100, 660));
+            Check(ships.Review is { Length: 10 } && ships.Review.All(c => c.Required == firstPlan &&
+                ships.Assignment(c.After, c.Required).Contains("溺没海  O > J")), "OJ visible on all ten preview rows");
+            Renderer.Snapshot(Path.Combine(output, "ja-next-preview.png"), textures);
+            foreach (var code in Loc.Codes)
+            {
+                for (int i = 0; i < 4; i++) Frame(next, code, false);
+                CheckLayout(code + " new route");
+            }
+            ships.Cancel();
+            Click(next, new(510, 371));
+            Click(next, PlanChoice("Sea"));
+            Click(next, new(940, 371));
+            Check(ships.Rules.All(r => r.Plan!.Points.SequenceEqual([46u, 41u])), "same code on another map");
+            Click(next, new(505, 371));
+            Click(next, PlanChoice("溺没海"));
+            void TypeRoute(string text)
+            {
+                Click(next, new(718, 370));
+                io.AddKeyEvent(ImGuiKey.ModCtrl, true);
+                io.AddKeyEvent(ImGuiKey.A, true);
+                Frame(next, "ja", false);
+                io.AddKeyEvent(ImGuiKey.A, false);
+                io.AddKeyEvent(ImGuiKey.ModCtrl, false);
+                Frame(next, "ja", false);
+                foreach (char c in text) io.AddInputCharacter(c);
+                Frame(next, "ja", false);
+                Click(next, new(940, 371));
+            }
+            var prior = ships.Rules.ToArray();
+            TypeRoute("OO");
+            Check(prior.SequenceEqual(ships.Rules), "invalid typed route cannot overwrite the draft");
+            TypeRoute("jo");
+            Check(ships.Rules.All(r => r.Plan!.Points.SequenceEqual([10u, 15u])), "type a reverse route");
+            TypeRoute("a-b");
+            Check(ships.Rules.All(r => r.Plan == ships.Plans[0]), "typed input selects a matching saved route");
+
             var navigation = Demo(false, false);
             Array.Fill(navigation.Subs.Rules, Rule.Keep);
             for (int i = 0; i < 4; i++) Frame(navigation, "ja", false);

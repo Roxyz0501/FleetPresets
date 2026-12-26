@@ -12,6 +12,8 @@ internal static class BatchTests
         checks++;
     }
 
+    private enum RouteProvider { Unavailable, Accept, Reject, Ignore }
+
     // The provider owns these objects. Only detached copies cross the simulated call gates.
     private sealed class Client : IClient
     {
@@ -20,10 +22,12 @@ internal static class BatchTests
         public readonly JObject Details = new();
         public readonly JArray Routes = [], Unlocks = [], Ventures = [];
         public readonly List<PlanKind> PlanReads = [];
+        public readonly List<SavedPlan[]> Additions = [];
+        public RouteProvider RouteSupport;
         public string Reason = "";
         public int Guards, Registrations, OfflineCalls, DetailCalls, ShipWrites, RetainerWrites;
         public int BytesRead, BytesWritten;
-        public int Writes => ShipWrites + RetainerWrites;
+        public int Writes => ShipWrites + RetainerWrites + Additions.Count;
         public int Reads => Registrations + OfflineCalls + DetailCalls + PlanReads.Count;
         public Func<int, bool>? AcceptWrite;
         public Action<int>? AfterWrite;
@@ -113,6 +117,18 @@ internal static class BatchTests
 
         public string Blocker(Kind kind) { Guards++; return Reason; }
 
+        public bool AddRoutes(SavedPlan[] plans)
+        {
+            if (RouteSupport == RouteProvider.Unavailable) return false;
+            Additions.Add([.. plans]);
+            var payload = new JArray(plans.Select(p => JObject.Parse(p.Json)));
+            BytesWritten += Bytes(payload);
+            if (RouteSupport == RouteProvider.Reject) return false;
+            if (RouteSupport == RouteProvider.Accept)
+                foreach (var plan in payload) Routes.Add(plan.DeepClone());
+            return true;
+        }
+
         public void WriteCharacter(JObject data)
         {
             ShipWrites++;
@@ -135,12 +151,13 @@ internal static class BatchTests
         {
             Guards = Registrations = OfflineCalls = DetailCalls = ShipWrites = RetainerWrites = 0;
             PlanReads.Clear();
+            Additions.Clear();
             BytesRead = BytesWritten = 0;
         }
 
         public void Report(string operation) =>
             Console.WriteLine($"{operation}: guards {Guards}, reads {Registrations}+{OfflineCalls}+{DetailCalls}+{PlanReads.Count} " +
-                $"({BytesRead} B), writes {ShipWrites}+{RetainerWrites} ({BytesWritten} B)");
+                $"({BytesRead} B), writes {ShipWrites}+{RetainerWrites}+{Additions.Count} ({BytesWritten} B)");
     }
 
     private static Change[] Preview(Entry[] entries, Kind kind, Rule[] rules) =>
@@ -689,10 +706,157 @@ internal static class BatchTests
             "undo cannot reactivate a deleted route");
     }
 
+    private static void NextRoutes()
+    {
+        var created = SavedPlan.CreateRoute([15, 10], "OJ");
+        Check(created is { Kind: PlanKind.Route, Pending: true } && created.Points.SequenceEqual([15u, 10u]) &&
+            Guid.TryParse(created.Id, out var id) && id != Guid.Empty, "draft route has ordered points and a fresh ID");
+        uint[][] invalid = [[], [0], [10, 10], [1, 2, 3, 4, 5, 6]];
+        foreach (var points in invalid)
+        {
+            bool rejected = false;
+            try { SavedPlan.CreateRoute(points, "Invalid"); }
+            catch (ArgumentException) { rejected = true; }
+            Check(rejected, "invalid ordered route rejected before submission");
+        }
+
+        var client = PlanClient();
+        client.RouteSupport = RouteProvider.Accept;
+        client.Routes.Add(Route("OJ", 2, 6));
+        var original = (JArray)client.Routes.DeepClone();
+        var draft = LoadPlans(client).Subs;
+        client.ResetCounts();
+        var oj = draft.ForRoute([15, 10], "OJ");
+        draft.Rules[0] = new(Plan: oj);
+        var repeated = draft.ForRoute([15, 10], "Second label");
+        draft.Rules[1] = new(Plan: repeated);
+        var jo = draft.ForRoute([10, 15], "JO");
+        draft.Rules[2] = new(Plan: jo);
+        draft.Rules[3] = new(Plan: draft.ForRoute([6, 8], "Unchecked"));
+        Check(oj.Pending && oj.Name.Length > 0 && oj.Name != "OJ" && oj.Id != (string?)client.Routes[2]["GUID"],
+            "existing name with different points is preserved and new label disambiguated");
+        Check(repeated == oj && jo.Pending && jo.Id != oj.Id && jo.Points.SequenceEqual([10u, 15u]),
+            "pending OJ reused across slots, reversed JO distinct");
+        draft.Preview();
+        Check(draft.Included.Count == 8 && client is { Reads: 0, Writes: 0, Guards: 0 },
+            "planning and preview have no provider side effects");
+        draft.Included.RemoveWhere(t => t.Slot == 4);
+        var previous = client.Rows.DeepClone();
+        draft.Submit(client);
+        Check(draft is { Status: "Success", Applied: 6, Undo.Length: 6 } &&
+            client is { ShipWrites: 2, RetainerWrites: 0, Additions.Count: 1 },
+            "six assignments across two owners use one registration and two ship writes");
+        var submitted = client.Additions.Single();
+        Check(submitted.Length == 2 && submitted.All(p => p.Pending) &&
+            submitted.Select(p => p.Id).ToHashSet().SetEquals([oj.Id, jo.Id]),
+            "register each confirmed ordered route once and omit unchecked route");
+        Check(client.Routes.Count == original.Count + 2 &&
+            JToken.DeepEquals(original, new JArray(client.Routes.Take(original.Count))),
+            "existing routes remain intact");
+        for (int owner = 0; owner < 2; owner++)
+        {
+            foreach (string ship in new[] { "Zulu", "Alpha", "Beta" })
+            {
+                var expected = (JObject)previous[owner]!["AdditionalSubmarineData"]![ship]!.DeepClone();
+                expected["VesselBehavior"] = (int)Behavior.Route;
+                expected["SelectedPointPlan"] = ship == "Beta" ? jo.Id : oj.Id;
+                Check(JToken.DeepEquals(client.Sub(ship, owner), expected), "next and repeat sets the ordered route only");
+            }
+            Check(JToken.DeepEquals(client.Sub("Gamma", owner), previous[owner]!["AdditionalSubmarineData"]!["Gamma"]) &&
+                JToken.DeepEquals(client.Row(owner)["EnabledSubs"], previous[owner]!["EnabledSubs"]),
+                "unselected slots and activity preserved");
+        }
+        client.Report("Create OJ and JO for six assignments");
+
+        var saved = client.Routes.DeepClone();
+        client.ResetCounts();
+        draft.Preview(undo: true);
+        draft.Submit(client);
+        Check(draft is { Status: "Success", Applied: 6, Undo.Length: 0 } && JToken.DeepEquals(previous, client.Rows) &&
+            JToken.DeepEquals(saved, client.Routes) && client.Additions.Count == 0,
+            "undo restores ship settings without removing or registering routes");
+
+        // Previously created plans must still work without support for creating more.
+        client.RouteSupport = RouteProvider.Unavailable;
+        var reuse = LoadPlans(client).Subs;
+        var existing = reuse.ForRoute([15, 10], "Another label");
+        Check(!existing.Pending && existing.Id == oj.Id, "reuse saved route by ordered points despite name mismatch");
+        reuse.Rules[0] = new(Plan: existing);
+        reuse.Rules[1] = new(Plan: reuse.ForRoute([15, 10], "OJ"));
+        reuse.Rules[2] = new(Plan: reuse.ForRoute([4, 7], "Omitted"));
+        reuse.Preview();
+        reuse.Included.RemoveWhere(t => t.Slot == 3);
+        client.ResetCounts();
+        reuse.Submit(client);
+        Check(reuse is { Status: "Success", Applied: 4 } && client.ShipWrites == 2 &&
+            client.Additions.Count == 0 && JToken.DeepEquals(saved, client.Routes),
+            "only existing routes selected, no registration required");
+    }
+
+    private static void NextRouteFailures()
+    {
+        static Draft Pending(Client client)
+        {
+            var draft = LoadPlans(client).Subs;
+            draft.Rules[0] = new(Plan: draft.ForRoute([15, 10], "OJ"));
+            draft.Rules[1] = new(Behavior: Behavior.Level);
+            draft.Preview();
+            client.ResetCounts();
+            return draft;
+        }
+
+        foreach (var reason in new[] { "Busy", "Multi", "Catalog", "Name", "Ship" })
+        {
+            var client = PlanClient();
+            client.RouteSupport = RouteProvider.Accept;
+            var draft = Pending(client);
+            if (reason == "Catalog") client.Routes.Add(Route("Added elsewhere", 15, 10));
+            else if (reason == "Name") client.Routes.Add(Route(draft.Rules[0].Plan!.Name, 12, 6));
+            else if (reason == "Ship") client.Sub("Alpha", 1)["VesselBehavior"] = (int)Behavior.Finalize;
+            else client.Reason = reason;
+            draft.Submit(client);
+            var expected = reason is "Catalog" or "Name" or "Ship" ? "Stale" : reason;
+            Check(draft.Status == expected && client.Writes == 0 && draft.Undo.Length == 0,
+                "block registration and ship writes before any mutation: " + reason);
+        }
+
+        foreach (var provider in new[] { RouteProvider.Unavailable, RouteProvider.Reject, RouteProvider.Ignore })
+        {
+            var client = PlanClient();
+            client.RouteSupport = provider;
+            var draft = Pending(client);
+            var before = client.Routes.DeepClone();
+            draft.Submit(client);
+            Check(draft.Status == "RouteFailed" && draft.Undo.Length == 0 &&
+                client is { ShipWrites: 0, RetainerWrites: 0 } && JToken.DeepEquals(before, client.Routes),
+                "registration failure also blocks unrelated changes: " + provider);
+            Check(client.Additions.Count == (provider == RouteProvider.Unavailable ? 0 : 1),
+                "registration never retried automatically");
+        }
+
+        var refreshed = PlanClient();
+        var edit = Pending(refreshed);
+        edit.Cancel();
+        var pending = edit.Rules[0].Plan;
+        edit.ReadPlans(refreshed);
+        Check(edit.Rules[0].Plan == pending, "refresh preserves an unregistered proposal");
+        refreshed.Routes.Add(Route("Saved while editing", 15, 10));
+        edit.ReadPlans(refreshed);
+        Check(edit.Rules[0].Plan is { Pending: false, Name: "Saved while editing" } &&
+            refreshed.Writes == 0, "refresh reuses an identical route registered elsewhere");
+
+        var none = PlanClient();
+        none.RouteSupport = RouteProvider.Accept;
+        var uncheckedDraft = Pending(none);
+        uncheckedDraft.Included.Clear();
+        uncheckedDraft.Submit(none);
+        Check(none is { Reads: 0, Writes: 0, Guards: 0 }, "deselecting every row skips all provider calls");
+    }
+
     public static int Run()
     {
         checks = 0;
-        Console.WriteLine("Batch fixture. Counts are roster+offline+additional+catalog reads and character+retainer writes. " +
+        Console.WriteLine("Batch fixture. Counts are roster+offline+additional+catalog reads and character+retainer+registration writes. " +
             "Bytes are compact UTF-8 JSON data payloads, excluding guards, routing arguments and call overhead.");
         ExampleAndUndo();
         Exclusions();
@@ -703,6 +867,8 @@ internal static class BatchTests
         StalePlans();
         ParsePlans();
         UndoSavedRoute();
+        NextRoutes();
+        NextRouteFailures();
         Console.WriteLine($"Batch: {checks} checks.");
         return checks;
     }
