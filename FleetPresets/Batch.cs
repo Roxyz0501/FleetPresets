@@ -19,6 +19,7 @@ internal static class Batch
         {
             var blocker = client.Blocker(kind);
             if (blocker != "") return new(blocker, []);
+            if (!SavedPlan.StillAvailable(client, changes)) return new("Stale", []);
             var fresh = Snapshot.Read(client, kind);
             if (changes.Any(c => !fresh.Matches(c.Target, c.Before))) return new("Stale", []);
             writes = fresh.Prepare(client, changes);

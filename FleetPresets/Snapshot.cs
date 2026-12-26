@@ -95,7 +95,8 @@ internal sealed class Snapshot
         bool hasPlan = list.Count != 0 && list.All(x => x is JObject task &&
             (long?)task["ID"] > 0 && (long?)task["Num"] > 0);
         return new((bool)data["EnablePlanner"]!, (uint)data["VenturePlanIndex"]!,
-            (bool)data["WithdrawGil"]!, (bool)data["Deposit"]!, percent, hasPlan, plan.ToString(Formatting.None));
+            (bool)data["WithdrawGil"]!, (bool)data["Deposit"]!, percent, hasPlan, plan.ToString(Formatting.None),
+            Text(data["LinkedVenturePlan"]), Text(plan["Name"]));
     }
 
     public Action[] Prepare(IClient client, Change[] changes)
@@ -118,9 +119,13 @@ internal sealed class Snapshot
                     }
                     data["VesselBehavior"] = (int)s.Behavior;
                     data["UnlockMode"] = (int)s.Mode;
+                    if (s.PointPlan != ((Ship)change.Before!).PointPlan) data["SelectedPointPlan"] = s.PointPlan;
+                    if (s.UnlockPlan != ((Ship)change.Before!).UnlockPlan) data["SelectedUnlockPlan"] = s.UnlockPlan;
                     if (ships.Add(t.Owner.Cid)) actions.Add(() => client.WriteCharacter(row));
                     break;
                 case Retainer r:
+                    if (r.PlanSignature != ((Retainer)change.Before!).PlanSignature)
+                        data["VenturePlan"] = JObject.Parse(r.PlanSignature);
                     data["EnablePlanner"] = r.Planner;
                     data["VenturePlanIndex"] = r.Position;
                     data["WithdrawGil"] = r.Gil;

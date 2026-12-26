@@ -5,6 +5,54 @@ internal sealed class Draft(Kind kind)
 {
     public readonly Kind Kind = kind;
     public Rule[] Rules = Enumerable.Repeat(Rule.Keep, kind == Kind.Subs ? 4 : 10).ToArray();
+    private SavedPlan[] plans = [];
+    private readonly Dictionary<SavedPlan, string> captions = [];
+    private readonly Dictionary<SavedPlan, string> summaries = [];
+    private readonly Dictionary<(PlanKind, string), string> vessels = [];
+    private readonly Dictionary<string, string> ventures = [];
+    public SavedPlan[] Plans
+    {
+        get => plans;
+        set
+        {
+            plans = value;
+            captions.Clear();
+            summaries.Clear();
+            vessels.Clear();
+            ventures.Clear();
+            var groups = plans.GroupBy(p => (p.Kind, SavedPlan.Caption(p.Name)));
+            foreach (var group in groups)
+            {
+                int index = 0;
+                foreach (var p in group)
+                {
+                    var label = group.Key.Item2;
+                    if (label.Length == 0) label = Summary(p);
+                    if (group.Count() > 1) label = $"[{++index}] {label}";
+                    captions[p] = label;
+                    if (p.Kind == PlanKind.Venture) ventures[p.Json] = label;
+                    else vessels[(p.Kind, p.Id)] = label;
+                }
+            }
+        }
+    }
+
+    public string Label(SavedPlan plan) => captions.GetValueOrDefault(plan) ?? SavedPlan.Caption(plan.Name);
+    public string Summary(SavedPlan plan)
+    {
+        if (!summaries.TryGetValue(plan, out var text)) summaries[plan] = text = plan.Summary();
+        return text;
+    }
+
+    public string Assignment(Options? options) => options switch
+    {
+        Ship { Behavior: Behavior.Route } s => vessels.GetValueOrDefault((PlanKind.Route, s.PointPlan)) ?? s.PointPlan,
+        Ship { Behavior: Behavior.Unlock } s when s.UnlockPlan != Guid.Empty.ToString() =>
+            vessels.GetValueOrDefault((PlanKind.Unlock, s.UnlockPlan)) ?? s.UnlockPlan,
+        Retainer { HasPlan: true } r => ventures.GetValueOrDefault(r.PlanSignature) ?? SavedPlan.Caption(r.PlanName),
+        _ => ""
+    };
+    public bool CatalogError;
     public readonly HashSet<Owner> Selected = [];
     public Entry[] Data = [];
     public Entry[] Display = [];
@@ -16,6 +64,33 @@ internal sealed class Draft(Kind kind)
     public readonly HashSet<Target> Included = [];
     public bool Reverting;
     public bool Ready;
+
+    public void ReadPlans(IClient client)
+    {
+        CatalogError = false;
+        var available = new List<SavedPlan>();
+        void LoadKind(PlanKind type)
+        {
+            try { available.AddRange(SavedPlan.Read(client, type)); }
+            catch (Exception) { CatalogError = true; }
+        }
+        if (Owners.Length > 0)
+        {
+            if (Kind == Kind.Subs)
+            {
+                LoadKind(PlanKind.Route);
+                LoadKind(PlanKind.Unlock);
+            }
+            else LoadKind(PlanKind.Venture);
+        }
+        Plans = available.ToArray();
+        for (int i = 0; i < Rules.Length; i++)
+        {
+            if (Rules[i].Plan is not { } choice || available.Contains(choice)) continue;
+            Rules[i] = Rule.Keep;
+            Status = "PlanRemoved";
+        }
+    }
 
     public void Load(Entry[] entries)
     {
@@ -47,7 +122,7 @@ internal sealed class Draft(Kind kind)
     {
         Reverting = undo;
         Status = "";
-        Review = undo ? Undo : Rule.Preview(Data, Kind, Selected, Rules);
+        Review = undo ? Undo : Rule.Preview(Data, Kind, Selected, Rules, Plans);
         Included.Clear();
         foreach (var change in Review)
             if (change.Editable) Included.Add(change.Target);
@@ -117,6 +192,8 @@ internal sealed partial class Editor
                 var data = Snapshot.Read(client).Entries();
                 Subs.Load(data);
                 Retainers.Load(data);
+                Subs.ReadPlans(client);
+                Retainers.ReadPlans(client);
             }
             catch (Exception)
             {

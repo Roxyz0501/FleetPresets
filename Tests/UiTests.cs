@@ -22,6 +22,7 @@ internal static unsafe class UiTests
         }
 
         var context = ImGui.CreateContext();
+        var extraAtlas = ImGui.ImFontAtlas();
         try
         {
             var io = ImGui.GetIO();
@@ -37,6 +38,7 @@ internal static unsafe class UiTests
                 foreach (var c in glyphs)
                     Check(font.FindGlyphNoFallback(c) != null, $"missing glyph U+{(int)c:X4}");
             var textures = Renderer.ReadTextures();
+            var gameFont = FontProxy.Faces[0];
 
             Vector2[] tabCenters = new Vector2[2];
             int visibleTab = -1;
@@ -47,7 +49,6 @@ internal static unsafe class UiTests
                 ImGui.NewFrame();
                 ImGui.SetNextWindowPos(Vector2.Zero);
                 ImGui.SetNextWindowSize(io.DisplaySize);
-                var gameFont = ImGui.GetFont();
                 using (fonts.Push(code))
                 {
                     ImGui.Begin("Fleet Presets", ImGuiWindowFlags.NoSavedSettings);
@@ -97,6 +98,58 @@ internal static unsafe class UiTests
                 io.AddMouseButtonEvent(0, false);
                 Draw();
                 Draw();
+            }
+
+            static Vector2 PlanCell(int slot)
+            {
+                var state = ImGui.GetCurrentContext();
+                for (int i = 0; i < state.Tables.Buf.Size; i++)
+                {
+                    var table = state.Tables.Buf[i];
+                    if (table.LastFrameActive != state.FrameCount || table.ColumnsCount != 5 ||
+                        table.CurrentRow < slot || table.Columns.Data == null) continue;
+                    var plan = table.Columns.Data[1];
+                    float rowHeight = table.RowPosY2 - table.RowPosY1;
+                    return new((plan.WorkMinX + plan.WorkMaxX) / 2,
+                        table.RowPosY2 - (table.CurrentRow - slot + .5f) * rowHeight);
+                }
+                throw new InvalidOperationException("No plan table on screen.");
+            }
+
+            // Locate the fixture name in the actual popup. Section headings and the
+            // number of choices may change without shifting a click to a different plan.
+            Vector2 PlanChoice(string name)
+            {
+                var stack = ImGui.GetCurrentContext().OpenPopupStack;
+                if (stack.Size == 0 || stack[stack.Size - 1].Window == null)
+                    throw new InvalidOperationException("No plan selector open for " + name);
+                var vertices = stack[stack.Size - 1].Window->DrawList->VtxBuffer;
+                for (int i = 0; i + 4 * name.Length <= vertices.Size; i++)
+                {
+                    int n = 0;
+                    for (; n < name.Length; n++)
+                    {
+                        var glyph = gameFont.FindGlyphNoFallback(name[n]);
+                        if (glyph == null || vertices[i + 4 * n].Uv != new Vector2(glyph->U0, glyph->V0)) break;
+                    }
+                    if (n == name.Length) return (vertices[i].Pos + vertices[i + 2].Pos) / 2;
+                }
+                throw new InvalidOperationException("No visible plan named " + name);
+            }
+
+            void ChoosePlan(Editor editor, Draft draft, int slot, string name)
+            {
+                var before = draft.Rules.ToArray();
+                var chosen = draft.Plans.Single(p => p.Name == name);
+                Click(editor, PlanCell(slot));
+                Frame(editor, "ja", false);
+                if (slot == 1)
+                    Renderer.Snapshot(Path.Combine(output, $"ja-{draft.Kind.ToString().ToLowerInvariant()}-choices.png"), textures);
+                Click(editor, PlanChoice(name));
+                Check(ImGui.GetCurrentContext().FontStack.Size == 0, "font balance after choosing " + name);
+                Check(draft.Rules[slot - 1].Plan == chosen, $"plan {name} in slot {slot}");
+                Check(before.Where((_, i) => i != slot - 1).SequenceEqual(draft.Rules.Where((_, i) => i != slot - 1)),
+                    "preserve other slots after choosing " + name);
             }
 
             void CheckLayout(string name)
@@ -168,10 +221,39 @@ internal static unsafe class UiTests
             Check(!draft.Included.Contains(first), "exclude first change");
             Click(navigation, new(70, 646));
             Check(draft.Review == null && draft.Rules.SequenceEqual(Rule.Example()), "cancel preserves draft");
+            ChoosePlan(navigation, draft, 1, "Discovery");
+            ChoosePlan(navigation, draft, 3, "Reef");
+            // Re-open an already populated field with a distinct font texture for plan names.
+            gameFont = extraAtlas.AddFontDefault();
+            extraAtlas.Build();
+            extraAtlas.SetTexID(0, new ImTextureID((ulong)textures.Count + 1));
+            ChoosePlan(navigation, draft, 3, "Trench");
+            gameFont = FontProxy.Faces[0];
+            Check(draft.Rules[0].EffectiveBehavior == Behavior.Unlock &&
+                draft.Rules[2].EffectiveBehavior == Behavior.Route, "plan selection changes voyage behavior");
+            Click(navigation, new(100, 660));
+            Check(draft.Review is { Length: 10 } && draft.Review.All(change =>
+                change.After is Ship ship && change.Target.Slot switch
+                {
+                    1 => ship.Behavior == Behavior.Unlock && ship.UnlockPlan == draft.Rules[0].Plan!.Id,
+                    3 => ship.Behavior == Behavior.Route && ship.PointPlan == draft.Rules[2].Plan!.Id,
+                    _ => ship.Behavior == Behavior.Level
+                }), "voyage choices across three characters");
+            Click(navigation, tabCenters[1]);
+            var retainersDraft = navigation.Retainers;
+            Array.Fill(retainersDraft.Rules, Rule.Keep);
+            for (int i = 0; i < 3; i++) Frame(navigation, "ja", false);
+            ChoosePlan(navigation, retainersDraft, 1, "Hunt");
+            ChoosePlan(navigation, retainersDraft, 2, "Quick");
+            Click(navigation, new(100, 660));
+            Check(retainersDraft.Review is { Length: 6 } && retainersDraft.Review.All(change =>
+                change.After is Retainer { Planner: true, Position: 0 } r &&
+                change.Editable && r.PlanName == (change.Target.Slot == 1 ? "Hunt" : "Quick")), "per-slot plans in preview");
         }
         finally
         {
             ImGui.DestroyContext(context);
+            extraAtlas.Destroy();
             FontProxy.Release();
         }
         return checks;

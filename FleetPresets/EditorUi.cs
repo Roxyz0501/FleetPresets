@@ -8,14 +8,14 @@ internal sealed partial class Editor
     private static readonly Vector4 Teal = new(.42f, .9f, .83f, 1);
     private static readonly Vector4 Amber = new(1, .78f, .39f, 1);
     private static readonly string[] Toggles = ["Keep", "On", "Off"];
-    private static readonly string[] Behaviors = ["Keep", "Finalize", "Redeploy", "Level", "Unlock"];
+    private static readonly string[] Behaviors = ["Keep", "Finalize", "Redeploy", "Level", "Unlock", "Route"];
     private static readonly string[] Modes = ["Keep", "WhileLevel", "SpamOne", "Several"];
     private static readonly string[] Transfers = ["Keep", "Off", "Withdraw", "Deposit"];
     private string language = "en";
     private ImFontPtr names;
     private Change[]? formattedReview;
     private string reviewLanguage = "";
-    private (string Target, string Before, string After)[] labels = [];
+    private (string Target, string Before, string After, string FromPlan, string ToPlan)[] labels = [];
     private string T(string key) => Loc.Get(language, key);
     private string Yes(bool value) => T(value ? "On" : "Off");
 
@@ -114,6 +114,8 @@ internal sealed partial class Editor
                 if (Primary(T("Example") + "###Example", new Vector2(-1, 33))) draft.Rules = Rule.Example();
             }
             else ImGui.TextWrapped(T("RetHint"));
+            if (draft.CatalogError) ImGui.TextWrapped(T("PlanError"));
+            else if (draft.Plans.Length == 0) ImGui.TextWrapped(T("EmptyPlans"));
             ImGui.Spacing();
             if (ImGui.Button(T("CopyAll") + "###Copy")) Array.Fill(draft.Rules, draft.Rules[0]);
             if (ImGui.GetContentRegionAvail().X > 0 &&
@@ -121,11 +123,12 @@ internal sealed partial class Editor
                 ImGui.SameLine();
             if (ImGui.Button(T("Reset") + "###Reset")) Array.Fill(draft.Rules, Rule.Keep);
             ImGui.Spacing();
-            if (ImGui.BeginTable("##rulesTable", 4, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH |
+            if (ImGui.BeginTable("##slotPlans", 5, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH |
                 ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.Resizable))
             {
                 ImGui.TableSetupColumn(T("Slot"), ImGuiTableColumnFlags.WidthFixed, Math.Max(37, ImGui.CalcTextSize(T("Slot")).X));
-                ImGui.TableSetupColumn(T(sub ? "Behavior" : "Planner"), ImGuiTableColumnFlags.WidthStretch, sub ? 1.35f : 1);
+                ImGui.TableSetupColumn(T(sub ? "VoyagePlans" : "Planner"), ImGuiTableColumnFlags.WidthStretch, sub ? 1.55f : 1.7f);
+                ImGui.TableSetupColumn(T(sub ? "Behavior" : "UsePlan"), ImGuiTableColumnFlags.WidthStretch, sub ? 1.35f : .95f);
                 ImGui.TableSetupColumn(T(sub ? "UnlockMode" : "Gil"), ImGuiTableColumnFlags.WidthStretch, 1.25f);
                 ImGui.TableSetupColumn(T(sub ? "Activity" : "Percent"), ImGuiTableColumnFlags.WidthStretch, sub ? .8f : 1);
                 ImGui.TableHeadersRow();
@@ -137,7 +140,8 @@ internal sealed partial class Editor
                     ImGui.AlignTextToFramePadding();
                     ImGui.TextColored(draft.Rules[i] == Rule.Keep ? Vector4.One : Teal, (i + 1).ToString());
                     var r = draft.Rules[i];
-                    var result = sub ? EditShip(r) : EditRetainer(r);
+                    var plan = ChoosePlan(draft, r.Plan);
+                    var result = sub ? EditShip(r, plan) : EditRetainer(r, plan);
                     if (result != null) draft.Rules[i] = result;
                     ImGui.PopID();
                 }
@@ -181,7 +185,17 @@ internal sealed partial class Editor
                         Line(e.Target.Owner.Address);
                         Line($"{e.Target.Slot}  {e.Target.Name}");
                         ImGui.PopFont();
-                        Line(e.Current == null ? T("Unavailable") : Describe(e.Current));
+                        var plan = draft.Assignment(e.Current);
+                        if (plan.Length > 0)
+                        {
+                            ImGui.TableNextColumn();
+                            ImGui.PushFont(names);
+                            Inline(plan, ImGui.GetContentRegionAvail().X * .38f);
+                            ImGui.PopFont();
+                            ImGui.SameLine();
+                            Inline(Describe(e.Current));
+                        }
+                        else Line(e.Current == null ? T("Unavailable") : Describe(e.Current));
                     }
             }
             finally { clipper.Destroy(); }
@@ -192,7 +206,12 @@ internal sealed partial class Editor
     private static void Line(string text)
     {
         ImGui.TableNextColumn();
-        float available = ImGui.GetContentRegionAvail().X;
+        Inline(text);
+    }
+
+    private static void Inline(string text, float? limit = null)
+    {
+        float available = limit ?? ImGui.GetContentRegionAvail().X;
         if (ImGui.CalcTextSize(text).X <= available)
         {
             ImGui.TextUnformatted(text);
@@ -215,19 +234,90 @@ internal sealed partial class Editor
         }
     }
 
-    private Rule? EditShip(Rule r)
+    private SavedPlan? ChoosePlan(Draft draft, SavedPlan? choice)
     {
-        int b = Choose("##behavior", Behaviors, (int?)r.Behavior + 1 ?? 0);
+        ImGui.TableNextColumn();
+        ImGui.SetNextItemWidth(-1);
+        var label = choice == null ? T("Keep") : draft.Label(choice);
+        var uiFont = ImGui.GetFont();
+        bool custom = choice != null;
+        if (custom) ImGui.PushFont(names);
+        bool show = ImGui.BeginCombo("##savedPlan", label, ImGuiComboFlags.HeightLarge);
+        if (!show && choice != null && ImGui.IsItemHovered())
+        {
+            ImGui.BeginTooltip();
+            ImGui.TextUnformatted(label);
+            ImGui.TextUnformatted(draft.Summary(choice));
+            ImGui.EndTooltip();
+        }
+        if (!show)
+        {
+            if (custom) ImGui.PopFont();
+            return choice;
+        }
+        // Pop the preview font on the same window that pushed it.
+        if (custom) ImGui.PushFont(uiFont);
+        try
+        {
+            if (ImGui.Selectable(T("Keep") + "###Keep", choice == null)) choice = null;
+            if (draft.Plans.Length == 0) ImGui.TextWrapped(T("EmptyPlans"));
+            PlanKind? last = null;
+            for (int i = 0; i < draft.Plans.Length; i++)
+            {
+                var plan = draft.Plans[i];
+                if (last != plan.Kind)
+                {
+                    last = plan.Kind;
+                    ImGui.Separator();
+                    ImGui.TextColored(Teal, T(plan.Kind switch
+                    {
+                        PlanKind.Route => "Route", PlanKind.Unlock => "UnlockPlan", _ => "Planner"
+                    }));
+                }
+                ImGui.PushFont(names);
+                ImGui.PushID(i);
+                if (ImGui.Selectable(draft.Label(plan), plan == choice)) choice = plan;
+                if (ImGui.IsItemHovered())
+                {
+                    ImGui.BeginTooltip();
+                    ImGui.TextUnformatted(draft.Label(plan));
+                    ImGui.TextUnformatted(draft.Summary(plan));
+                    ImGui.EndTooltip();
+                }
+                if (plan == choice) ImGui.SetItemDefaultFocus();
+                ImGui.PopID();
+                ImGui.PopFont();
+            }
+        }
+        finally
+        {
+            if (custom) ImGui.PopFont();
+            ImGui.EndCombo();
+            if (custom) ImGui.PopFont();
+        }
+        return choice;
+    }
+
+    private Rule? EditShip(Rule r, SavedPlan? plan)
+    {
+        var expected = plan?.Kind switch
+        {
+            PlanKind.Route => Behavior.Route, PlanKind.Unlock => Behavior.Unlock, _ => r.Behavior
+        };
+        int b = Choose("##behavior", Behaviors, (int?)expected + 1 ?? 0);
         int m = Choose("##mode", Modes, (int?)r.Mode + 1 ?? 0);
         bool? active = Toggle("##active", r.Active);
         Behavior? behavior = b == 0 ? null : (Behavior)(b - 1);
         Mode? mode = m == 0 ? null : (Mode)(m - 1);
-        return behavior == r.Behavior && mode == r.Mode && active == r.Active ? null : new(behavior, mode, active);
+        if (expected != behavior) plan = null;
+        if (plan != null) behavior = null;
+        return behavior == r.Behavior && mode == r.Mode && active == r.Active && r.Plan == plan
+            ? null : new(behavior, mode, active, Plan: plan);
     }
 
-    private Rule? EditRetainer(Rule r)
+    private Rule? EditRetainer(Rule r, SavedPlan? plan)
     {
-        bool? planner = Toggle("##planner", r.Planner);
+        bool? planner = Toggle("##planner", plan == r.Plan ? r.Planner : plan == null ? null : r.Planner ?? true);
         int g = Choose("##gil", Transfers, (int?)r.Gil + 1 ?? 0);
         Transfer? gil = g == 0 ? null : (Transfer)(g - 1);
         ImGui.TableNextColumn();
@@ -244,8 +334,8 @@ internal sealed partial class Editor
             ImGui.EndCombo();
         }
         int? percent = pct == 0 ? null : pct;
-        return (planner, gil, percent) == (r.Planner, r.Gil, r.Percent) ? null :
-            new(Planner: planner, Gil: gil, Percent: percent);
+        return (planner, gil, percent, plan) == (r.Planner, r.Gil, r.Percent, r.Plan) ? null :
+            new(Planner: planner, Gil: gil, Percent: percent, Plan: plan);
     }
 
     private bool? Toggle(string id, bool? current) =>
@@ -286,9 +376,12 @@ internal sealed partial class Editor
             labels = rows.Select(c =>
             {
                 bool modeChanged = c.Before is Ship a && c.After is Ship b && a.Mode != b.Mode;
+                bool revised = c.Before is Retainer old && c.After is Retainer next &&
+                    old.PlanName == next.PlanName && old.PlanSignature != next.PlanSignature;
                 return ($"{c.Target.Slot}  {c.Target.Name}",
                     Describe(c.Before, modeChanged && c.After is not Ship { Behavior: Behavior.Unlock }),
-                    c.Issue != "" ? T(c.Issue) : Describe(c.After, modeChanged));
+                    c.Issue != "" ? T(c.Issue) : Describe(c.After, modeChanged) + (revised ? " / " + T("Revised") : ""),
+                    draft.Assignment(c.Before), c.Issue != "" ? "" : draft.Assignment(c.After));
             }).ToArray();
             formattedReview = rows;
             reviewLanguage = language;
@@ -333,8 +426,10 @@ internal sealed partial class Editor
                 Cell(labels[i].Target);
                 ImGui.PopFont();
                 Cell(labels[i].Before);
+                PlanLine(labels[i].FromPlan);
                 ImGui.PushStyleColor(ImGuiCol.Text, c.Issue != "" ? Amber : selected ? Teal : Vector4.One);
                 Cell(labels[i].After);
+                PlanLine(labels[i].ToPlan);
                 ImGui.PopStyleColor();
                 ImGui.PopID();
             }
@@ -354,6 +449,16 @@ internal sealed partial class Editor
         ImGui.PushTextWrapPos(0);
         ImGui.TextUnformatted(text);
         ImGui.PopTextWrapPos();
+    }
+
+    private void PlanLine(string text)
+    {
+        if (text.Length == 0) return;
+        ImGui.PushFont(names);
+        ImGui.PushTextWrapPos(0);
+        ImGui.TextUnformatted(text);
+        ImGui.PopTextWrapPos();
+        ImGui.PopFont();
     }
 
     private string Describe(Options? options, bool showMode = false) => options switch

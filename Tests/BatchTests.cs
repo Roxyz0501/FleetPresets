@@ -18,11 +18,13 @@ internal static class BatchTests
         public readonly List<ulong> Ids = [];
         public readonly JArray Rows = [];
         public readonly JObject Details = new();
+        public readonly JArray Routes = [], Unlocks = [], Ventures = [];
+        public readonly List<PlanKind> PlanReads = [];
         public string Reason = "";
         public int Guards, Registrations, OfflineCalls, DetailCalls, ShipWrites, RetainerWrites;
         public int BytesRead, BytesWritten;
         public int Writes => ShipWrites + RetainerWrites;
-        public int Reads => Registrations + OfflineCalls + DetailCalls;
+        public int Reads => Registrations + OfflineCalls + DetailCalls + PlanReads.Count;
         public Func<int, bool>? AcceptWrite;
         public Action<int>? AfterWrite;
         public int FailOfflineAt;
@@ -95,6 +97,20 @@ internal static class BatchTests
             return (JObject)Details.DeepClone();
         }
 
+        public JArray Plans(PlanKind kind)
+        {
+            PlanReads.Add(kind);
+            var data = kind switch
+            {
+                PlanKind.Route => Routes,
+                PlanKind.Unlock => Unlocks,
+                PlanKind.Venture => Ventures,
+                _ => throw new InvalidOperationException()
+            };
+            BytesRead += Bytes(data);
+            return (JArray)data.DeepClone();
+        }
+
         public string Blocker(Kind kind) { Guards++; return Reason; }
 
         public void WriteCharacter(JObject data)
@@ -118,11 +134,12 @@ internal static class BatchTests
         public void ResetCounts()
         {
             Guards = Registrations = OfflineCalls = DetailCalls = ShipWrites = RetainerWrites = 0;
+            PlanReads.Clear();
             BytesRead = BytesWritten = 0;
         }
 
         public void Report(string operation) =>
-            Console.WriteLine($"{operation}: guards {Guards}, reads {Registrations}+{OfflineCalls}+{DetailCalls} " +
+            Console.WriteLine($"{operation}: guards {Guards}, reads {Registrations}+{OfflineCalls}+{DetailCalls}+{PlanReads.Count} " +
                 $"({BytesRead} B), writes {ShipWrites}+{RetainerWrites} ({BytesWritten} B)");
     }
 
@@ -366,15 +383,326 @@ internal static class BatchTests
             noReadback is { Writes: 2, OfflineCalls: 2 }, "unverifiable outcome cannot be undone or retried automatically");
     }
 
+    private static JObject Route(string name, params uint[] points) => new()
+    {
+        ["GUID"] = Guid.NewGuid().ToString(), ["Name"] = name, ["Points"] = new JArray(points)
+    };
+
+    private static JObject Unlock(string name) => new()
+    {
+        ["GUID"] = Guid.NewGuid().ToString(), ["Name"] = name, ["ExcludedRoutes"] = new JArray(2u, 5u),
+        ["UnlockSubs"] = true, ["EnforceDSSSinglePoint"] = false, ["EnforcePlan"] = true
+    };
+
+    private static JObject Venture(string name, uint ventureId) => new()
+    {
+        ["Name"] = name,
+        ["List"] = new JArray(new JObject { ["ID"] = ventureId, ["Num"] = 3 }),
+        ["PlanCompleteBehavior"] = 2
+    };
+
+    private static Client PlanClient()
+    {
+        var client = new Client();
+        client.Routes.Add(Route("East", 1, 2, 3, 4, 5));
+        client.Routes.Add(Route("West", 9));
+        client.Unlocks.Add(Unlock("Explore"));
+        client.Ventures.Add(Venture("Gather", 4));
+        client.Ventures.Add(Venture("Fish", 5));
+        // Existing plan references can point to a plan outside the currently loaded catalogs.
+        foreach (JObject row in client.Rows)
+        {
+            foreach (var item in ((JObject)row["AdditionalSubmarineData"]!).Properties().Select(p => p.Value))
+            {
+                item["SelectedUnlockPlan"] = Guid.NewGuid().ToString();
+                item["SelectedPointPlan"] = Guid.NewGuid().ToString();
+            }
+        }
+        return client;
+    }
+
+    private static Editor LoadPlans(Client client)
+    {
+        var editor = new Editor();
+        editor.Tick(client);
+        Check(editor.Subs.Ready && editor.Retainers.Ready, "initial manual load");
+        foreach (var draft in new[] { editor.Subs, editor.Retainers })
+            draft.Selected.UnionWith(draft.Owners);
+        return editor;
+    }
+
+    private static void VoyagePlans()
+    {
+        var client = PlanClient();
+        var editor = LoadPlans(client);
+        Check(client is { Reads: 6, Writes: 0, Guards: 0 } && client.PlanReads.Distinct().Count() == 3 &&
+            editor.Subs.Plans.Length == 3 && editor.Retainers.Plans.Length == 2, "three catalogs read once");
+        client.Report("Initial load with five saved plans");
+        var draft = editor.Subs;
+        var explore = draft.Plans.Single(p => p.Name == "Explore");
+        var east = draft.Plans.Single(p => p.Name == "East");
+        var west = draft.Plans.Single(p => p.Name == "West");
+        draft.Rules = [new(Plan: explore), new(Plan: east), new(Plan: west), new(Plan: east)];
+        client.ResetCounts();
+        for (int i = 0; i < 100; i++)
+        {
+            editor.Tick(client);
+            draft.Preview();
+            editor.Retainers.Preview();
+        }
+        Check(client is { Reads: 0, Writes: 0, Guards: 0 }, "repeated ticks and saved plan previews use cached catalogs");
+        Check(draft.Included.Count == 8, "all voyage proposals eligible");
+        foreach (var change in draft.Review!)
+        {
+            var old = (Ship)change.Before!;
+            var expected = change.Target.Slot switch
+            {
+                1 => old with { Behavior = Behavior.Unlock, UnlockPlan = (string)client.Unlocks[0]["GUID"]! },
+                3 => old with { Behavior = Behavior.Route, PointPlan = (string)client.Routes[1]["GUID"]! },
+                _ => old with { Behavior = Behavior.Route, PointPlan = (string)client.Routes[0]["GUID"]! }
+            };
+            Check(change.After == expected, "correct plan by slot, preserving activation, unlock mode and other references");
+        }
+        draft.Included.RemoveWhere(t => t.Owner.Cid == 2 && t.Slot == 4);
+        var before = client.Rows.DeepClone();
+        var routes = client.Routes.DeepClone();
+        var unlocks = client.Unlocks.DeepClone();
+        draft.Submit(client);
+        Check(draft is { Status: "Success", Applied: 7, Attempted: 7, Undo.Length: 7 }, "seven plan assignments confirmed");
+        Check(client is { ShipWrites: 2, RetainerWrites: 0, Reads: 6 } &&
+            client.PlanReads.ToHashSet().SetEquals([PlanKind.Unlock, PlanKind.Route]),
+            "revalidate only the two selected catalogs once");
+        client.Report("Seven ship plan assignments");
+        Check(JToken.DeepEquals(client.Sub("Gamma", 1), before[1]!["AdditionalSubmarineData"]!["Gamma"]),
+            "unchecked duplicate slot not changed");
+        Check(JToken.DeepEquals(routes, client.Routes) && JToken.DeepEquals(unlocks, client.Unlocks), "ship catalogs untouched");
+        Check(draft.Plans.Length == 3 && draft.Rules.All(r => r == Rule.Keep), "plans available without rearming after apply");
+        client.ResetCounts();
+        draft.Preview(undo: true);
+        draft.Submit(client);
+        Check(draft is { Status: "Success", Applied: 7, Undo.Length: 0 } && JToken.DeepEquals(before, client.Rows),
+            "undo voyage plans restores references, behavior and activation");
+        Check(client.PlanReads.Count == 0 && client.ShipWrites == 2, "undo from old values requires no catalog fetch");
+    }
+
+    private static void VenturePlans()
+    {
+        var client = PlanClient();
+        var gather = client.Ventures[0];
+        var fish = client.Ventures[1];
+        gather["Future"] = new JObject { ["Nested"] = "keep" };
+        client.Detail(1, "Ann")["EnablePlanner"] = true;
+        client.Detail(1, "Zed")["VenturePlan"]!["List"] = new JArray();
+        client.Detail(1, "Bob")["LinkedVenturePlan"] = "Do not replace";
+        client.Detail(2, "Ann")["VenturePlan"] = fish.DeepClone();
+        client.Detail(2, "Bob")["EnablePlanner"] = true;
+        client.Detail(2, "Bob")["VenturePlan"] = gather.DeepClone();
+        var draft = LoadPlans(client).Retainers;
+        var first = draft.Plans.Single(p => p.Name == "Gather");
+        var second = draft.Plans.Single(p => p.Name == "Fish");
+        Check(first.Id == "" && second.Id == "" && first.Json != second.Json,
+            "venture catalogs identify plans by content when IPC omits plan and task GUIDs");
+        draft.Rules[0] = new(Plan: first, Planner: true);
+        draft.Rules[1] = new(Plan: second, Planner: false);
+        draft.Rules[2] = new(Plan: first, Planner: true);
+        draft.Preview();
+        var changes = draft.Review!;
+        Check(changes.Length == 6 && draft.Included.Count == 3, "three venture edits, two identical and one linked");
+        Check(!changes[2].Editable && changes[2].Issue.Length > 0, "linked venture excluded");
+        Check(changes[0].After is Retainer { Planner: true, Position: 0, HasPlan: true }, "first venture on empty plan");
+        Check(changes[1].After is Retainer { Planner: false, Position: 0 }, "switch plan with planner off");
+        Check(!changes[4].Editable && !changes[5].Editable &&
+            changes[4].After is Retainer { Position: 2 } && changes[5].After is Retainer { Position: 2 },
+            "same plan leaves progress untouched");
+        var ann = draft.Data.Single(e => e.Target.Owner.Cid == 2 && e.Target.Name == "Ann");
+        Check(new Rule(Plan: second, Planner: true).Propose(ann).After is Retainer { Position: 0 },
+            "enable existing plan restarts it");
+        var bob = draft.Data.Single(e => e.Target.Owner.Cid == 2 && e.Target.Name == "Bob");
+        Check(new Rule(Plan: second).Propose(bob).After is Retainer { Planner: true, Position: 0 },
+            "switching plan can preserve enabled state");
+
+        client.ResetCounts();
+        client.Detail(1, "Zed")["Other"] = false;
+        var before = client.Details.DeepClone();
+        var source = client.Ventures.DeepClone();
+        draft.Submit(client);
+        Check(draft is { Status: "Success", Applied: 3, Attempted: 3, Undo.Length: 3 },
+            "retainer plan writes verified per row");
+        Check(client is { RetainerWrites: 3, ShipWrites: 0, Reads: 7 } &&
+            client.PlanReads.SequenceEqual([PlanKind.Venture]), "single selected venture catalog validated");
+        client.Report("Three retainer plan assignments");
+        Check(JToken.DeepEquals(client.Detail(1, "Zed")["VenturePlan"], gather) &&
+            JToken.DeepEquals(client.Detail(2, "Zed")["VenturePlan"], gather) &&
+            JToken.DeepEquals(client.Detail(1, "Ann")["VenturePlan"], fish),
+            "whole plan including task IDs and extension fields assigned by slot");
+        Check((bool?)client.Detail(1, "Zed")["Other"] == false &&
+            (int?)client.Detail(1, "Zed")["WithdrawGilPercent"] == 75 &&
+            JToken.DeepEquals(before["#0000000000000001 Bob"], client.Detail(1, "Bob")),
+            "fresh settings and linked entry unaffected");
+        Check(JToken.DeepEquals(source, client.Ventures), "saved venture plan originals untouched");
+        client.ResetCounts();
+        draft.Preview(undo: true);
+        draft.Submit(client);
+        Check(draft.Status == "Success" && JToken.DeepEquals(before, client.Details) && client.PlanReads.Count == 0,
+            "undo restores empty plans, active plans and indices without reading catalogs");
+    }
+
+    private static void StalePlans()
+    {
+        foreach (var kind in new[] { PlanKind.Route, PlanKind.Unlock, PlanKind.Venture })
+        foreach (var delete in new[] { false, true })
+        {
+            var client = PlanClient();
+            var editor = LoadPlans(client);
+            var draft = kind == PlanKind.Venture ? editor.Retainers : editor.Subs;
+            var items = kind switch
+            {
+                PlanKind.Route => client.Routes,
+                PlanKind.Unlock => client.Unlocks,
+                _ => client.Ventures
+            };
+            draft.Rules[0] = new(Plan: draft.Plans.Single(p => p.Name == (string)items[0]["Name"]!));
+            draft.Preview();
+            Check(draft.Included.Count == 2, "eligible before saved plan edit");
+            if (delete) items.RemoveAt(0);
+            else if (kind == PlanKind.Route) items[0]["Points"]![0] = 7;
+            else if (kind == PlanKind.Unlock) items[0]["UnlockSubs"] = false;
+            else items[0]["List"]![0]!["Num"] = 6;
+            client.ResetCounts();
+            draft.Submit(client);
+            Check(draft.Status == "Stale" && client.Writes == 0 && client.PlanReads.SequenceEqual([kind]),
+                "changed or deleted catalog item blocks all writes");
+        }
+        var linked = PlanClient();
+        var retainers = LoadPlans(linked).Retainers;
+        retainers.Rules[0] = new(Plan: retainers.Plans[0]);
+        retainers.Preview();
+        linked.Detail(2, "Zed")["LinkedVenturePlan"] = "New link";
+        retainers.Submit(linked);
+        Check(retainers.Status == "Stale" && linked.Writes == 0, "new venture link invalidates proposal");
+    }
+
+
+    private static void ParsePlans()
+    {
+        var routes = SavedPlan.Parse(PlanKind.Route, new JArray(Route("Same", 1), Route("Same", 2)));
+        Check(routes.Length == 2 && routes[0].Id != routes[1].Id, "duplicate names preserve distinct voyage references");
+        var route = Route("One", 3);
+        var duplicate = Route("Two", 5);
+        duplicate["GUID"] = route["GUID"];
+        Check(SavedPlan.Parse(PlanKind.Route, new JArray(route, duplicate)).Length == 0,
+            "duplicate route IDs are ambiguous");
+        var unlock = Unlock("North");
+        Check(SavedPlan.Parse(PlanKind.Unlock, new JArray(unlock, unlock.DeepClone())).Length == 0,
+            "duplicate unlock IDs are ambiguous");
+        var venture = Venture("Repeated", 4);
+        var other = Venture("Other", 5);
+        venture["GUID"] = Guid.NewGuid().ToString();
+        venture["List"]![0]!["GUID"] = Guid.NewGuid().ToString();
+        other["GUID"] = venture["GUID"];
+        other["List"]![0]!["GUID"] = Guid.NewGuid().ToString();
+        var sameName = other.DeepClone();
+        sameName["Name"] = "Repeated";
+        var parsed = SavedPlan.Parse(PlanKind.Venture, new JArray(venture, other, sameName, venture.DeepClone()));
+        Check(parsed.Length == 3 && parsed.Select(p => p.Id).Distinct().Count() == 1 &&
+            parsed.Select(p => p.Json).Distinct().Count() == 3, "distinct venture copies can share IDs or names");
+        Check(SavedPlan.Caption("  A##B\nC ") == "A＃＃B C", "user names do not create ImGui IDs or additional lines");
+
+        foreach (var kind in new[] { PlanKind.Unlock, PlanKind.Venture, PlanKind.Route })
+        {
+            var candidate = kind switch
+            {
+                PlanKind.Unlock => Unlock("Test"),
+                PlanKind.Venture => Venture("Test", 1),
+                _ => Route("Test", 1)
+            };
+            if (kind != PlanKind.Venture)
+            {
+                foreach (string id in new[] { "", "not-a-guid", Guid.Empty.ToString() })
+                {
+                    candidate["GUID"] = id;
+                    Check(SavedPlan.Parse(kind, new JArray(candidate)).Length == 0, "exclude malformed catalog IDs");
+                }
+                candidate["GUID"] = Guid.NewGuid().ToString();
+            }
+            candidate["Delete"] = true;
+            Check(SavedPlan.Parse(kind, new JArray(candidate)).Length == 0, "exclude plans marked for deletion");
+        }
+        foreach (var points in new[] { new JArray(), new JArray(0), new JArray(-1), new JArray("1"),
+                     new JArray(1, 1), new JArray(1, 2, 3, 4, 5, 6) })
+        {
+            var bad = Route("Bad", 1);
+            bad["Points"] = points;
+            Check(SavedPlan.Parse(PlanKind.Route, new JArray(bad)).Length == 0, "malformed route excluded");
+        }
+        foreach (string key in new[] { "ExcludedRoutes", "UnlockSubs", "EnforceDSSSinglePoint", "EnforcePlan" })
+        {
+            var bad = Unlock("Bad");
+            bad[key] = "unavailable";
+            Check(SavedPlan.Parse(PlanKind.Unlock, new JArray(bad)).Length == 0, "malformed unlock excluded");
+        }
+        foreach (int behavior in new[] { -1, 0, 1, 2, 3, 4 })
+        {
+            var item = Venture("Test", 7);
+            item["PlanCompleteBehavior"] = behavior;
+            Check(SavedPlan.Parse(PlanKind.Venture, new JArray(item)).Length == (behavior is >= 0 and <= 3 ? 1 : 0),
+                "venture completion behavior range");
+        }
+        foreach (var key in new[] { "ID", "Num" })
+        foreach (var value in new JToken[] { 0, -1, "1", JValue.CreateNull() })
+        {
+            var item = Venture("Bad", 7);
+            item["List"]![0]![key] = value;
+            Check(SavedPlan.Parse(PlanKind.Venture, new JArray(item)).Length == 0, "invalid venture step excluded");
+        }
+
+        var empty = new Client(0);
+        LoadPlans(empty);
+        Check(empty.PlanReads.Count == 0, "skip catalogs without eligible owners");
+        var test = PlanClient();
+        var editor = LoadPlans(test);
+        Check(!new Rule(Plan: editor.Retainers.Plans[0]).Propose(editor.Subs.Data[0]).Editable &&
+            !new Rule(Plan: editor.Subs.Plans[0]).Propose(editor.Retainers.Data[0]).Editable &&
+            !new Rule(Behavior: Behavior.Route).Propose(editor.Subs.Data[0]).Editable,
+            "incompatible and missing route choices excluded");
+        editor.Subs.Rules[0] = new(Plan: editor.Subs.Plans.Single(p => p.Name == "East"));
+        test.Routes.RemoveAt(0);
+        editor.Subs.ReadPlans(test);
+        Check(editor.Subs.Status == "PlanRemoved" && editor.Subs.Rules[0] == Rule.Keep, "manual refresh disarms removed choice");
+    }
+
+    private static void UndoSavedRoute()
+    {
+        var client = PlanClient();
+        client.Sub()["VesselBehavior"] = (int)Behavior.Route;
+        client.Sub()["SelectedPointPlan"] = client.Routes[0]["GUID"];
+        var draft = LoadPlans(client).Subs;
+        draft.Rules[0] = new(Plan: draft.Plans.Single(p => p.Name == "Explore"));
+        draft.Preview();
+        draft.Submit(client);
+        Check(draft.Status == "Success" && draft.Applied == 2, "replace an existing saved route");
+        client.Routes.RemoveAt(0);
+        client.ResetCounts();
+        draft.Preview(undo: true);
+        draft.Submit(client);
+        Check(draft.Status == "Stale" && client.PlanReads.SequenceEqual([PlanKind.Route]) && client.Writes == 0,
+            "undo cannot reactivate a deleted route");
+    }
+
     public static int Run()
     {
         checks = 0;
-        Console.WriteLine("Batch fixture. Counts are roster+offline+additional reads and character+retainer writes. " +
+        Console.WriteLine("Batch fixture. Counts are roster+offline+additional+catalog reads and character+retainer writes. " +
             "Bytes are compact UTF-8 JSON data payloads, excluding guards, routing arguments and call overhead.");
         ExampleAndUndo();
         Exclusions();
         Retainers();
         StaleAndFailures();
+        VoyagePlans();
+        VenturePlans();
+        StalePlans();
+        ParsePlans();
+        UndoSavedRoute();
         Console.WriteLine($"Batch: {checks} checks.");
         return checks;
     }
