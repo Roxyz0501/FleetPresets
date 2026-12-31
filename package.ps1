@@ -9,6 +9,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
 
     $build = Join-Path $PSScriptRoot 'FleetPresets/bin/Release'
+    $source = Get-Content -LiteralPath 'FleetPresets/FleetPresets.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($source.Punchline -cnotmatch '^[^\r\n]+ / [^\r\n]+$' -or
+        $source.Description -cnotmatch '^できること　.+\n主な操作　.+\n主なコマンド　/fleetpresets .+\n\nFeatures — .+\nHow to use — .+\nCommands — /fleetpresets .+$') {
+        throw 'Expected a bilingual listing with the registered command and its effect'
+    }
     $manifest = Get-Content -LiteralPath (Join-Path $build 'FleetPresets.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $build 'FleetPresets.dll')).Version.ToString()
     if ($manifest.AssemblyVersion -ne $version -or $manifest.Author -ne 'Roxyz0501' -or
@@ -33,6 +38,14 @@ try {
     $zip = [IO.Compression.ZipFile]::OpenRead($pending)
     try {
         if ($zip.Entries.Count -ne $files.Length) { throw 'Unexpected ZIP content' }
+        $reader = [IO.StreamReader]::new($zip.GetEntry('FleetPresets.json').Open(), [Text.Encoding]::UTF8)
+        try { $packaged = $reader.ReadToEnd() | ConvertFrom-Json }
+        finally { $reader.Dispose() }
+        foreach ($field in 'InternalName', 'AssemblyVersion', 'Punchline', 'Description') {
+            if (![string]::Equals($source.$field, $packaged.$field, [StringComparison]::Ordinal)) {
+                throw "Source and ZIP differ in $field"
+            }
+        }
         foreach ($name in $files) {
             $entry = $zip.GetEntry($name)
             $fromZip = $entry.Open()

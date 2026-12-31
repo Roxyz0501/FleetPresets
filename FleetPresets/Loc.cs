@@ -23,6 +23,9 @@ internal static class Loc
         + string.Concat(StandardPluginTabs.Languages.Select(lang => lang.SelfName))
         + string.Concat(Codes.Select(StandardPluginInfo.Title));
 
+    public static InfoText SharedText(string key) => new(Get("en", key), Get("ja", key),
+        Get("de", key), Get("fr", key), Get("ko", key), Get("zh-Hans", key), Get("zh-Hant", key));
+
     public static string Get(string? code, string key)
     {
         if (!Messages.TryGetValue(key, out var translations)) return key;

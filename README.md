@@ -10,7 +10,9 @@ Dalamud API 15 と、動作中の AutoRetainer が必要です。Dalamud のカ�
 https://raw.githubusercontent.com/Roxyz0501/DalamudPluginRepo/main/repo.json
 ```
 
-`/fleetpresets` またはプラグインの設定ボタンから開きます。「情報」で AutoRetainer の読み込み状態を確認できます。
+`/fleetpresets` で設定画面を開閉します。プラグインの設定ボタンからも開けます。
+
+「設定」の右隣にある「コマンド」タブで使い方を確認できます。行の右端にある紙が重なった記号を押すと、`/fleetpresets` がクリップボードにコピーされます。コピーしてもコマンドは実行されません。「情報」タブでは AutoRetainer の読み込み状態を確認できます。
 
 ## 次の出航から O → J を繰り返す
 

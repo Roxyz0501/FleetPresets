@@ -19,6 +19,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly SettingsStore settings;
     private readonly LocalizedFonts fonts;
     private readonly StandardPluginInfo info;
+    private readonly StandardPluginCommands commandsTab = CreateCommands();
     private readonly CommandInfo commandInfo;
     private readonly AutoRetainerClient api;
     private readonly Lazy<RouteBook> routes;
@@ -53,10 +54,9 @@ public sealed class Plugin : IDalamudPlugin
         });
         settings = new SettingsStore(pi.ConfigFile.FullName, () => client.ClientLanguage.ToString(),
             () => pi.UiLanguage, (key, ex) => log.Warning("Fleet Presets {Status} ({Kind})", key, ex?.GetType().Name ?? key));
-        fonts = new(pi.UiBuilder.FontAtlas, [Loc.InfoGlyphs]);
-        var purpose = Loc.Messages["ArPurpose"];
+        fonts = new(pi.UiBuilder.FontAtlas, [Loc.InfoGlyphs, .. Loc.Codes.Select(commandsTab.GetFontText)]);
         info = new StandardPluginInfo(new PluginDependency("AutoRetainer", "AutoRetainer", true,
-            new InfoText(purpose[1], purpose[0], purpose[2], purpose[3], purpose[4], purpose[5], purpose[6])));
+            Loc.SharedText("ArPurpose")));
         commandInfo = new CommandInfo(OnCommand) { HelpMessage = T("Command") };
         if (!commands.AddHandler(Command, commandInfo))
         {
@@ -72,6 +72,9 @@ public sealed class Plugin : IDalamudPlugin
         shutdown = lifetime.GameShuttingDownToken.Register(Shutdown);
         unloading = lifetime.DalamudUnloadingToken.Register(Shutdown);
     }
+
+    internal static StandardPluginCommands CreateCommands() =>
+        new(new PluginCommand(Command, Loc.SharedText("Command")));
 
     private void OnCommand(string command, string args)
     {
@@ -131,7 +134,8 @@ public sealed class Plugin : IDalamudPlugin
                         StandardPluginTabs.DrawStandardTrailingTabs(
                             T("Settings"), "Settings", DrawSettings,
                             T("Language"), DrawLanguage, T("Support"), DrawSupport,
-                            StandardPluginInfo.Title(Code), DrawInfo);
+                            StandardPluginInfo.Title(Code), DrawInfo,
+                            commandsLabel: StandardPluginCommands.Title(Code), drawCommands: DrawCommands);
                     }
                     finally { ImGui.EndTabBar(); }
                 }
@@ -182,6 +186,7 @@ public sealed class Plugin : IDalamudPlugin
     private void DrawSupport() => StandardPluginTabs.DrawSupportContent(
         T("SupportHeading"), T("SupportBody"), T("Recipient"), T("SupportButton"));
     private void DrawInfo() => info.Draw(pi, Code);
+    private void DrawCommands() => commandsTab.Draw(Code);
 
     private void Shutdown()
     {

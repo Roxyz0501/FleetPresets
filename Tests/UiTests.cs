@@ -1,5 +1,7 @@
 using System.Numerics;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.ManagedFontAtlas;
 using FleetPresets;
@@ -7,6 +9,13 @@ using Roxyz0501.Dalamud.CommonUi;
 
 internal static unsafe class UiTests
 {
+    // This test context keeps both text capture and copy-button writes local.
+    private static readonly List<string> Clipboard = [];
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void CaptureText(void* userData, byte* value) =>
+        Clipboard.Add(Marshal.PtrToStringUTF8((nint)value) ?? "");
+
     public static int Run()
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);
@@ -27,25 +36,32 @@ internal static unsafe class UiTests
         {
             var io = ImGui.GetIO();
             io.IniFilename = null;
+            io.GetClipboardTextFn = null;
+            io.SetClipboardTextFn = (delegate* unmanaged[Cdecl]<void*, byte*, void>)&CaptureText;
+            io.ClipboardUserData = null;
             io.DeltaTime = 1f / 60;
             io.ConfigInputTrickleEventQueue = false;
             var atlas = DispatchProxy.Create<IFontAtlas, FontProxy>();
             // Simulate the game font used to display sheet and character names.
             const string gameGlyphs = "溺没海";
-            using var fonts = new LocalizedFonts(atlas, [Loc.InfoGlyphs, gameGlyphs]);
+            var commands = Plugin.CreateCommands();
+            var commandGlyphs = string.Concat(Loc.Codes.Select(commands.GetFontText));
+            using var fonts = new LocalizedFonts(atlas, [Loc.InfoGlyphs, gameGlyphs, commandGlyphs]);
             io.Fonts.Build();
             Check(FontProxy.Faces.Count == 4, "CJK face count");
-            var glyphs = (Loc.FontText + Loc.InfoGlyphs + gameGlyphs).Distinct().Where(c => !char.IsControl(c)).ToArray();
+            var glyphs = (Loc.FontText + Loc.InfoGlyphs + gameGlyphs + commandGlyphs)
+                .Distinct().Where(c => !char.IsControl(c)).ToArray();
             foreach (var font in FontProxy.Faces)
                 foreach (var c in glyphs)
                     Check(font.FindGlyphNoFallback(c) != null, $"missing glyph U+{(int)c:X4}");
             var textures = Renderer.ReadTextures();
             var gameFont = FontProxy.Faces[0];
 
-            Vector2[] tabCenters = new Vector2[2];
+            Vector2[] tabCenters = new Vector2[7];
+            string[] tabNames = new string[tabCenters.Length];
             int visibleTab = -1;
             float tabOverflow = 0, contentOverflow = 0;
-            void Frame(Editor editor, string code, bool showUnchanged)
+            void Frame(Editor editor, string code, bool showUnchanged, bool captureCommands = false)
             {
                 string T(string key) => Loc.Get(code, key);
                 ImGui.NewFrame();
@@ -63,12 +79,25 @@ internal static unsafe class UiTests
                                 T("Language"), T("LanguageHelp"), code),
                             T("Support"), () => StandardPluginTabs.DrawSupportContent(T("SupportHeading"),
                                 T("SupportBody"), T("Recipient"), T("SupportButton")),
-                            StandardPluginInfo.Title(code), () => ImGui.TextUnformatted(T("ArPurpose")));
+                            StandardPluginInfo.Title(code), () => ImGui.TextUnformatted(T("ArPurpose")),
+                            commandsLabel: StandardPluginCommands.Title(code), drawCommands: () =>
+                            {
+                                if (captureCommands) ImGui.LogToClipboard();
+                                commands.Draw(code);
+                                if (captureCommands) ImGui.LogFinish();
+                            });
                         var bar = ImGui.GetCurrentContext().CurrentTabBar;
                         visibleTab = -1;
-                        for (int i = 0; i < 2; i++)
+                        if (captureCommands) Check(bar.Tabs.Size == tabCenters.Length, "tab count " + code);
+                        for (int i = 0; i < Math.Min(bar.Tabs.Size, tabCenters.Length); i++)
                         {
                             var tab = bar.Tabs[i];
+                            if (captureCommands)
+                            {
+                                var buf = bar.TabsNames.Buf;
+                                Check((uint)tab.NameOffset < (uint)buf.Size, "tab name " + i);
+                                tabNames[i] = Marshal.PtrToStringUTF8((nint)(buf.Data + tab.NameOffset))!;
+                            }
                             if (bar.VisibleTabId == tab.ID) visibleTab = i;
                             tabCenters[i] = new(bar.BarRect.Min.X + tab.Offset + tab.Width / 2,
                                 (bar.BarRect.Min.Y + bar.BarRect.Max.Y) / 2);
@@ -90,9 +119,9 @@ internal static unsafe class UiTests
                 return demo;
             }
 
-            void Click(Editor editor, Vector2 point)
+            void Click(Editor editor, Vector2 point, string code = "ja")
             {
-                void Draw() => Frame(editor, "ja", false);
+                void Draw() => Frame(editor, code, false);
                 io.AddMousePosEvent(point.X, point.Y);
                 Draw();
                 io.AddMouseButtonEvent(0, true);
@@ -304,6 +333,51 @@ internal static unsafe class UiTests
             Check(retainersDraft.Review is { Length: 6 } && retainersDraft.Review.All(change =>
                 change.After is Retainer { Planner: true, Position: 0 } r &&
                 change.Editable && r.PlanName == (change.Target.Slot == 1 ? "Hunt" : "Quick")), "per-slot plans in preview");
+
+            Vector2 CopyButton()
+            {
+                var state = ImGui.GetCurrentContext();
+                for (int i = 0; i < state.Tables.Buf.Size; i++)
+                {
+                    var table = state.Tables.Buf[i];
+                    if (table.LastFrameActive != state.FrameCount || table.Columns.Data == null) continue;
+                    Check(table.ColumnsCount == 3, "no subcommand columns");
+                    Check(table.CurrentRow == 1, "one command after the header");
+                    var copy = table.Columns.Data[2];
+                    return new(copy.WorkMinX + 10, (table.RowPosY1 + table.RowPosY2) / 2);
+                }
+                throw new InvalidOperationException("Missing commands table.");
+            }
+
+            Click(navigation, tabCenters[2]);
+            Check(visibleTab == 2, "switch to settings");
+            Click(navigation, tabCenters[3]);
+            foreach (var size in new Vector2[] { new(1000, 690), new(840, 585) })
+            foreach (var code in Loc.Codes)
+            {
+                io.DisplaySize = size;
+                io.AddMousePosEvent(0, 0);
+                Clipboard.Clear();
+                for (int i = 0; i < 4; i++) Frame(navigation, code, false);
+                Check(Clipboard.Count == 0, "viewing commands does not copy " + code);
+                Frame(navigation, code, false, captureCommands: true);
+                Check(visibleTab == 3, "command tab keeps focus " + code);
+                Check(tabNames.Skip(2).SequenceEqual(new[]
+                {
+                    Loc.Get(code, "Settings") + "###Settings",
+                    StandardPluginCommands.Title(code) + "###PluginCommandReference",
+                    StandardPluginInfo.Title(code) + "###DependencyInfo",
+                    Loc.Get(code, "Language") + "###LanguageSettings",
+                    Loc.Get(code, "Support") + "###Support"
+                }), "localized tab order and IDs " + code);
+                Check(Clipboard.Count == 1 && Clipboard[0].Contains("/fleetpresets") && Clipboard[0].Contains(Loc.Get(code, "Command")),
+                    "rendered command description " + code);
+                CheckLayout(code + " commands");
+                if (size.X == 1000) Renderer.Snapshot(Path.Combine(output, code + "-commands.png"), textures);
+                Clipboard.Clear();
+                Click(navigation, CopyButton(), code);
+                Check(Clipboard is ["/fleetpresets"] && visibleTab == 3, "copy exact slash command once " + code);
+            }
         }
         finally
         {
